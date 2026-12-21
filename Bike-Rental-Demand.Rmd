@@ -1,0 +1,1915 @@
+---
+title: "STAT692 Final Project"
+author: "Traci Ellsworth"
+date: "2026-11-16"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(dplyr)
+library(tidyr)  #pivot_longer
+library(lubridate)
+library(ggplot2)
+library(patchwork)
+library(astsa)  #lag1.plot
+library(mgcv)  #gam/bam
+library(DescTools) #CramerV
+library(xgboost)
+library(itsadug)  #acf_resid
+library(rsample) #rolling_origin
+library(purrr)   #map
+```
+
+
+
+# Data Preparation
+
+## Load and Inspect:
+
+```{r load-data}
+day  <- read.csv("~/TAMU Work/Sem4 - STAT692 - Consulting/Final Project/day.csv")
+
+hour <- read.csv("~/TAMU Work/Sem4 - STAT692 - Consulting/Final Project/hour.csv")  #use hourly data unless research objective provides a defensible reason to use the daily file
+
+str(hour)
+str(day)
+```
+
+## Change Variables:
+
+```{r change-variables}
+#renaming variables to more intuitive names
+hour <- hour %>% rename(id = instant, date = dteday, DOW = weekday, weather = weathersit,
+                        temp_feel = atemp, tot_users = cnt)
+day <- day %>% rename(id = instant, date = dteday, DOW = weekday, weather = weathersit,
+                        temp_feel = atemp, tot_users = cnt)
+
+#make factors
+hour <- hour %>% mutate(season = case_when(season==1 ~ "Winter",
+                                           season==2 ~ "Spring",
+                                           season==3 ~ "Summer",
+                                           season==4 ~ "Fall"),
+                        yr = case_when(yr==0 ~ "2011", yr==1 ~ "2012")) %>% 
+                  mutate(season = factor(season), DOW = factor(DOW), weather = factor(weather), 
+                         yr = factor(yr), mnth = factor(mnth), hr = factor(hr),
+                         holiday = factor(holiday), workingday = factor(workingday)) 
+
+
+day <- day %>% mutate(season = case_when(season==1 ~ "Winter",
+                                           season==2 ~ "Spring",
+                                           season==3 ~ "Summer",
+                                           season==4 ~ "Fall"),
+                      yr = case_when(yr==0 ~ "2011", yr==1 ~ "2012")) %>% 
+                  mutate(season = factor(season), DOW = factor(DOW), 
+                         weather = factor(weather), yr = factor(yr), mnth = factor(mnth),
+                         holiday = factor(holiday), workingday = factor(workingday)) 
+
+
+#make date a date
+hour <- hour %>% mutate(date = as.Date(date),
+                        timestamp = as.POSIXct(date, tz="UTC") + hours(hr),
+                        dayofyr = yday(date))
+day <- day %>% mutate(date = as.Date(date), dayofyr = yday(date))
+```
+
+
+## Check (Missing, Duplicated, Etc.):
+
+```{r check-missing}
+#check for duplicates and missing values:
+sum(duplicated(hour))
+sum(duplicated(day))
+sum(is.na(hour))
+sum(is.na(day))
+
+#inspect missing hours for any pattern:
+#add missing rows to the dataframe with NA's
+all_hours <- data.frame(timestamp = seq(min(hour$timestamp), max(hour$timestamp), by="hour")) 
+all_hours <- all_hours %>% left_join(hour, by="timestamp") %>% mutate(is.missing = is.na(date))
+all_hours <- all_hours %>% mutate(date = as.Date(timestamp),
+                        hr = hour(timestamp),
+                        mnth = month(timestamp),
+                        yr = year(timestamp) - 2011,
+                        DOW = wday(timestamp))
+
+sum(all_hours$is.missing) #check number of missing hours
+plot(x=all_hours$date, y=all_hours$is.missing) #missing hours distributed across time
+
+#inspect just the missing hours
+is.missing <- all_hours %>% filter(is.missing == TRUE) %>% 
+  dplyr::select(timestamp, date, yr, mnth, hr, DOW) %>%  
+  mutate(yr = as.factor(yr), mnth = as.factor(mnth), hr = as.factor(hr), DOW = as.factor(DOW))
+summary(is.missing)
+table(is.missing$yr, is.missing$mnth)
+table(is.missing$hr)
+```
+
+# ------------------------------------------------------------------------------
+
+# EDA
+
+## Check Values & Distributions:
+
+```{r variable-distributions}
+# quartile summaries -----------------------------------------------------------
+summary(hour)
+summary(day)
+
+# histograms for numeric variables ---------------------------------------------
+# temp & temp feel
+thr <- ggplot(hour) + geom_histogram(aes(temp), bins=100) + 
+  labs(title="Temp (Hourly)")
+tfhr <- ggplot(hour) + geom_histogram(aes(temp_feel), bins=100) + 
+  labs(title="Temp Feel (Hourly)")
+td <- ggplot(day) + geom_histogram(aes(temp), bins=100) + 
+  labs(title="Temp (Daily)")
+tfd <- ggplot(day) + geom_histogram(aes(temp_feel), bins=100) + 
+  labs(title="Temp Feel (Daily)")
+(thr | tfhr) / (td | tfd)
+
+# windspeed & humidity
+humhr <- ggplot(hour) + geom_histogram(aes(hum), bins=100) + 
+  labs(title="Humidity (Hourly)")
+wshr <- ggplot(hour) + geom_histogram(aes(windspeed), bins=100) + 
+  labs(title="Windspeed (Hourly)")
+humd <- ggplot(day) + geom_histogram(aes(hum), bins=100) + 
+  labs(title="Humidity (Daily)")
+wsd <- ggplot(day) + geom_histogram(aes(windspeed), bins=100) + 
+  labs(title="Windspeed (Daily)")
+(humhr | wshr) / (humd | wsd)
+
+# users (total, casual, registered)
+p.tot.hr <- ggplot(hour) + 
+  geom_histogram(aes(x=tot_users, y=after_stat(density)), bins=100, fill="gray") + 
+  geom_density(aes(x=tot_users), color="deeppink", linewidth = 1.2) + 
+  labs(title="Total Users per Hour")
+p.reg.hr <- ggplot(hour) + 
+  geom_histogram(aes(x=registered, y=after_stat(density)), bins=100, fill="gray") + 
+  geom_density(aes(x=registered), color="slateblue", linewidth = 1.2) + 
+  labs(title="Registered Users per Hour")
+p.cas.hr <- ggplot(hour) + 
+  geom_histogram(aes(x=casual, y=after_stat(density)), bins=100, fill="gray") + 
+  geom_density(aes(x=casual), color="green4", linewidth = 1.2) + 
+  labs(title="Casual Users per Hour")
+p.tot.day <- ggplot(day) + 
+  geom_histogram(aes(x=tot_users, y=after_stat(density)), bins=100, fill="gray") + 
+  geom_density(aes(x=tot_users), color="deeppink", linewidth = 1.2) + 
+  labs(title="Total Users per Day")
+p.reg.day <- ggplot(day) + 
+  geom_histogram(aes(x=registered, y=after_stat(density)), bins=100, fill="gray") + 
+  geom_density(aes(x=registered), color="slateblue", linewidth = 1.2) + 
+  labs(title="Registered Users per Day")
+p.cas.day <- ggplot(day) + 
+  geom_histogram(aes(x=casual, y=after_stat(density)), bins=100, fill="gray") + 
+  geom_density(aes(x=casual), color="green4", linewidth = 1.2) + 
+  labs(title="Casual Users per Day")
+
+(p.tot.hr + p.reg.hr + p.cas.hr) / (p.tot.day + p.reg.day + p.cas.day)
+
+
+
+# registered vs. casual users --------------------------------------------------
+summary(hour$registered/hour$tot_users)
+ggplot(hour) + geom_histogram(aes(registered/tot_users), bins=100, fill="gray", color="black")
+
+# casual > reg?
+more.cas <- hour[hour$casual > hour$registered,]
+nrow(more.cas)
+summary(more.cas)
+
+plot(more.cas$casual - more.cas$registered, more.cas$registered, 
+     xlab="Num. of Registered Riders", ylab="Num. of Additional Casual Riders", 
+     main="Hours Where Casual Riders Outnumbered Registered Riders")
+
+sum(day$casual > day$registered)
+day[day$casual > day$registered,]
+
+```
+
+## Relationships Between Predictors
+
+```{r pred-pred relationships}
+# lag plots - is demand correlated with adjacent time periods? -----------------
+# total users
+lag1.plot(hour$tot_users, max.lag=24)
+lag1.plot(day$tot_users, max.lag = 14)
+# registered
+lag1.plot(hour$registered, max.lag=24)
+lag1.plot(day$registered, max.lag = 14)
+# casual
+lag1.plot(hour$casual, max.lag=24)
+lag1.plot(day$casual, max.lag = 14)
+
+# are weather variables correlated? is the category variable necessary? --------
+cor(hour[,c("temp","hum","windspeed")])
+
+p.temp <- ggplot(hour) + geom_boxplot(aes(y=temp, x=weather))
+p.hum <- ggplot(hour) + geom_boxplot(aes(y=hum, x=weather))
+p.ws <- ggplot(hour) + geom_boxplot(aes(y=windspeed, x=weather))
+(p.temp | p.hum | p.ws)
+
+ggplot(hour, aes(x=temp, y=hum, color=weather)) + geom_point() + geom_smooth()
+
+```
+
+## Relationships Between Predictors & Response
+
+```{r pred-resp relationships}
+# users vs. date (time series) -------------------------------------------------
+ggplot(day, aes(x=date, y=tot_users)) + geom_line(aes(color=mnth, group=1)) + 
+  geom_smooth(method="loess", color="black") + geom_smooth(method="lm", color="darkgray") +
+  labs(x="Date", y="Number of Users", title="Total Users Over Time")
+
+ggplot(day) + 
+  geom_line(aes(x=date, y=registered, color = "Registered")) + 
+  geom_line(aes(x=date, y=casual, color = "Casual")) + 
+  scale_color_manual(name = "User Type", values = c(
+    "Registered" = "deeppink", "Casual" = "steelblue")) + 
+  geom_smooth(aes(x=date, y=registered)) + 
+  geom_smooth(aes(x=date, y=casual)) + 
+  labs(x="Date", y="Number of Users", title="Registered & Casual Users Over Time")
+
+# users vs. year (YOY differences) ---------------------------------------------
+yr1 <- ggplot(hour, aes(x=yr, y=tot_users)) + geom_boxplot()
+yr2 <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x = group, y = users, fill = yr)) + geom_boxplot() + theme_minimal()
+yr1 / yr2
+
+# Daily Trends
+# users vs. hour of day --------------------------------------------------------
+hour %>% pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot() + geom_col(aes(x=hr, y=users, fill=group), position="stack") +
+  labs(title="Total Users by Hour of Day", x="Hour", y="Total Users (2011-12)")
+
+tot.hr <- ggplot(hour, aes(x=hr, y=tot_users)) + geom_boxplot() + geom_smooth(aes(group=1)) +
+   labs(title="Distribution of Total Users per Hour", x="Hour", y="Users")
+reg.hr <- ggplot(hour, aes(x=hr, y=registered)) + geom_boxplot() + geom_smooth(aes(group=1)) +
+   labs(title="Distribution of Registered Users per Hour", x="Hour", y="Users")
+cas.hr <- ggplot(hour, aes(x=hr, y=casual)) + geom_boxplot() + geom_smooth(aes(group=1)) +
+   labs(title="Distribution of Casual Users per Hour", x="Hour", y="Users")
+(tot.hr) / (reg.hr | cas.hr)
+
+# Yearly Trends (by season, by month, by day) - same overaching trend regardless of granularity or user type (flat-ish inverted parabola with peak in summer)
+# users vs. season -------------------------------------------------------------
+season1 <- ggplot(hour, aes(x=season, y=tot_users)) + geom_boxplot()
+season2 <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x = group, y = users, fill = season)) + geom_boxplot() + theme_minimal()
+season1 / season2
+
+# users vs. month --------------------------------------------------------------
+month1 <- ggplot(hour, aes(x=mnth, y=tot_users)) + geom_boxplot()
+month2 <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x = group, y = users, fill = mnth)) + geom_boxplot() + theme_minimal()
+month1 / month2
+
+# users vs. day of year --------------------------------------------------------
+doy <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x=dayofyr, y=users, color=group)) + geom_point(alpha=0.1) + geom_smooth()
+doy
+
+# Weekly Trends (by DOW and workingday) - doesn't show much difference for total users, but does show trend is inverted for casual vs. registered users (registered trend suggests higher commuting use vs. weekends/holidays)
+# users vs. workingday ---------------------------------------------------------
+wd1 <- ggplot(hour, aes(x=workingday, y=tot_users)) + geom_boxplot()
+wd2 <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x = group, y = users, fill = workingday)) + geom_boxplot() + theme_minimal()
+wd1 / wd2
+
+# users vs. DOW ----------------------------------------------------------------
+DOW1 <- ggplot(hour, aes(x=DOW, y=tot_users)) + geom_boxplot()
+DOW2 <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x = group, y = users, fill = DOW)) + geom_boxplot() + theme_minimal()
+DOW1 / DOW2
+
+# users vs. holiday ------------------------------------------------------------
+holiday1 <- ggplot(hour, aes(x=holiday, y=tot_users)) + geom_boxplot()
+holiday2 <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x = group, y = users, fill = holiday)) + geom_boxplot() + theme_minimal()
+holiday1 / holiday2
+
+# Weather Variables
+# users vs. weather ------------------------------------------------------------
+weather1 <- ggplot(hour, aes(x=weather, y=tot_users)) + geom_boxplot()
+weather2 <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x = group, y = users, fill = weather)) + geom_boxplot() + theme_minimal()
+weather1 / weather2
+
+# users vs. temp ---------------------------------------------------------------
+temp <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x=temp, y=users, color=group)) + geom_point(alpha=0.1) + geom_smooth()
+temp
+
+# users vs. hum ----------------------------------------------------------------
+hum <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x=hum, y=users, color=group)) + geom_point(alpha=0.1) + geom_smooth()
+hum
+
+# investigate humidity == 0 days
+nrow(hour[hour$hum==0,])
+summary(hour[hour$hum==0,])
+# what does humidity on other days like this look like?
+similar.hours <- hour$hum[hour$hum!=0 & hour$weather==3 & hour$mnth==3 & hour$temp<=0.44]
+summary(similar.hours)
+boxplot(similar.hours)
+# assign the median of 0.9300 to these hours instead of 0
+hour <- hour %>% mutate(hum = ifelse(hum==0, 0.93, hum))
+
+hum <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x=hum, y=users, color=group)) + geom_point(alpha=0.1) + geom_smooth()
+hum
+
+
+# users vs. windspeed ----------------------------------------------------------
+ws <- hour %>% 
+  pivot_longer(cols = c(registered, casual), names_to = "group", values_to = "users") %>%
+  ggplot(aes(x=windspeed, y=users, color=group)) + geom_point(alpha=0.1) + geom_smooth()
+ws
+```
+
+## Interactions Between Predictors vs. Response
+
+### Time x Time Interactions
+
+```{r time-interactions}
+# hour x season ----------------------------------------------------------------
+hr.seas.tot <- ggplot(hour, aes(x = season, y = tot_users, fill = factor(hr))) + 
+  geom_boxplot(show.legend=FALSE) + 
+  labs(title = "Total Users by Hour of Day Within Seasons",
+       x = "Season", y = "Total Users") + theme_minimal()
+hr.seas.reg <- ggplot(hour, aes(x = season, y = registered, fill = factor(hr))) + 
+  geom_boxplot(show.legend=FALSE) + 
+  labs(title = "Registered Users by Hour of Day Within Seasons",
+       x = "Season", y = "Registered Users") + theme_minimal()
+hr.seas.cas <- ggplot(hour, aes(x = season, y = casual, fill = factor(hr))) + 
+  geom_boxplot(show.legend=FALSE) + 
+  labs(title = "Casual Users by Hour of Day Within Seasons",
+       x = "Season", y = "Casual Users") + theme_minimal()
+hr.seas.tot / hr.seas.reg / hr.seas.cas
+# hourly trend appears same across seasons
+
+# month x season ---------------------------------------------------------------
+ggplot(hour, aes(x = factor(mnth), y = tot_users, fill = season)) + 
+  geom_boxplot() + 
+  labs(title = "Total Users by Month Within Seasons",x = "Month", y = "Total Users") + 
+  theme_minimal()
+
+
+# hour x workingday ------------------------------------------------------------
+hr.wd1 <- ggplot(hour, aes(x = factor(workingday), y = tot_users, fill = factor(hr))) + 
+  geom_boxplot(show.legend=FALSE) + 
+  labs(title = "Total Users by Hour of Day and Working/Not Working Day",
+       x = "Working Day", y = "Total Users") + theme_minimal()
+hr.wd2 <- ggplot(hour, aes(x = factor(workingday), y = registered, fill = factor(hr))) + 
+  geom_boxplot(show.legend=FALSE) + 
+  labs(title = "Registered Users by Hour and Working Day",
+       x = "Working Day", y = "Registered Users") + theme_minimal()
+hr.wd3 <- ggplot(hour, aes(x = factor(workingday), y = casual, fill = factor(hr))) + 
+  geom_boxplot(show.legend=FALSE) + 
+  labs(title = "Casual Users by Hour and Working Day",
+       x = "Working Day", y = "Casual Users") + theme_minimal()
+hr.wd1 / hr.wd2 / hr.wd3
+# very promising interaction - hourly trends seem to differ by working day & user type
+
+# # hour x DOW -------------------------------------------------------------------
+# ggplot(hour, aes(x = factor(DOW), y = tot_users, fill = factor(hr))) + 
+#   geom_boxplot(show.legend=FALSE) + 
+#   labs(title = "Total Users by Hour of Day and Day of Week",
+#        x = "DOW", y = "Total Users") + theme_minimal()
+# # Same as before, M-F look the same, and Sat-Sun look the same
+# 
+# # hour x Holiday ---------------------------------------------------------------
+# ggplot(hour, aes(x = factor(holiday), y = tot_users, fill = factor(hr))) + 
+#   geom_boxplot(show.legend=FALSE) + 
+#   labs(title = "Total Users by Hour of Day and Holiday",
+#        x = "Holiday", y = "Total Users") + theme_minimal()
+
+
+# # workingday x season
+# seas.wd1 <- ggplot(hour, aes(x = factor(workingday), y = tot_users, fill = factor(season))) + 
+#   geom_boxplot() + 
+#   labs(title = "Total Users by Season and Working Day",
+#        x = "Working Day", y = "Total Users") + theme_minimal()
+# seas.wd2 <- ggplot(hour, aes(x = factor(workingday), y = registered, fill = factor(season))) +
+#   geom_boxplot() + 
+#   labs(title = "Registered Users by Season and Working Day",
+#        x = "Working Day", y = "Registered Users", fill="Season") + theme_minimal()
+# seas.wd3 <- ggplot(hour, aes(x = factor(workingday), y = casual, fill = factor(season))) + 
+#   geom_boxplot() + 
+#   labs(title = "Casual Users by Season and Working Day",
+#        x = "Working Day", y = "Casual Users", fill="Season") + theme_minimal()
+# seas.wd2 / seas.wd3
+# # season pattern roughly the same for working vs. non-working days for all users
+
+# workingday x month
+mnth.wd1 <- ggplot(hour, aes(x = factor(workingday), y = tot_users, fill = factor(mnth))) + 
+  geom_boxplot(show.legend=FALSE) + 
+  labs(title = "Total Users by Month and Working Day",
+       x = "Working Day", y = "Total Users") + theme_minimal()
+mnth.wd2 <- ggplot(hour, aes(x = factor(workingday), y = registered, fill = factor(mnth))) +
+  geom_boxplot(show.legend=FALSE) + 
+  labs(title = "Registered Users by Month and Working Day",
+       x = "Working Day", y = "Registered Users") + theme_minimal()
+mnth.wd3 <- ggplot(hour, aes(x = factor(workingday), y = casual, fill = factor(mnth))) + 
+  geom_boxplot(show.legend=FALSE) + 
+  labs(title = "Casual Users by Month and Working Day",
+       x = "Working Day", y = "Casual Users") + theme_minimal()
+mnth.wd2 / mnth.wd3
+# trend across months stays roughly the same btwn working / non-working days for both users. May be a very slight interaction
+
+```
+
+### Weather x Weather Interactions
+
+```{r weather-interactions}
+hour$weather[hour$weather=="4"] <- "3"  #only 3 obs. - collapse into next category
+
+# weather x temp ---------------------------------------------------------------
+wtemp1 <- ggplot(hour, aes(x=temp, y=tot_users, color=weather)) + 
+  geom_point(alpha=0.1) + geom_smooth() + theme_minimal()
+wtemp2 <- ggplot(hour, aes(x=temp, y=tot_users, color=weather)) + 
+  geom_point(alpha=0.1) + geom_smooth(method="lm", se=FALSE) + theme_minimal()
+wtemp1 | wtemp2
+#cats 1 & 3 look parallel, 3 with lower intercept. cat 2 very slightly different slope
+#with loess smoothers, all are fairly similar
+
+# weather x hum ----------------------------------------------------------------
+whum1 <- ggplot(hour, aes(x=hum, y=tot_users, color=weather)) + 
+  geom_point(alpha=0.1) + geom_smooth() + theme_minimal()
+whum2 <- ggplot(hour, aes(x=hum, y=tot_users, color=weather)) + 
+  geom_point(alpha=0.1) + geom_smooth(method="lm", se=FALSE) + theme_minimal()
+whum1 | whum2
+#cats 2 & 3 look parallel. cat 1 has pretty different slope (more negative)
+#with loess smoothers, all are fairly similar
+
+# weather x windspeed ----------------------------------------------------------
+wws1 <- ggplot(hour, aes(x=windspeed, y=tot_users, color=weather)) + 
+  geom_point(alpha=0.1) + geom_smooth() + theme_minimal()
+wws2 <- ggplot(hour, aes(x=windspeed, y=tot_users, color=weather)) + 
+  geom_point(alpha=0.1) + geom_smooth(method="lm", se=FALSE) + theme_minimal()
+wws1 | wws2
+#cats 2 & 3 look parallel. cat 1 has pretty different slope (more positive)
+#with loess smoothers, cat 2 & 3 show little to no slope, and cat 1 looks like an inverted parabola
+
+# temp x hum -------------------------------------------------------------------
+t.hum <- hour %>% mutate(temp_bin = cut_number(temp, n=4)) %>% 
+  ggplot(aes(x=hum, y=tot_users)) + geom_point(alpha=0.1) + geom_smooth() + 
+  facet_wrap(~ temp_bin, labeller = label_both) + 
+  labs(title="Users vs. Humidity Across Temp Levels", x="Humidity", y="Total Users") +
+  theme_minimal()
+h.temp <- hour %>% mutate(hum_bin = cut_number(hum, n=4)) %>% 
+  ggplot(aes(x=temp, y=tot_users)) + geom_point(alpha=0.1) + geom_smooth() + 
+  facet_wrap(~ hum_bin, labeller = label_both) + 
+  labs(title="Users vs. Temp Across Humidity Levels", x="Temp", y="Total Users") +
+  theme_minimal()
+t.hum   #diff. intercepts & slopes (sharper decline with hum as temp rises)
+h.temp  #same intercepts, maybe slightly different slopes. All show increase with temp, but increase may be less steep with higher humidity levels
+
+t.hum.cas <- hour %>% mutate(temp_bin = cut_number(temp, n=4)) %>%
+  ggplot(aes(x=hum, y=casual)) + geom_point(alpha=0.1) + geom_smooth() + 
+  facet_wrap(~ temp_bin, labeller = label_both) + 
+  labs(title="Users vs. Humidity Across Temp Levels", x="Humidity", y="Casual Users") +
+  theme_minimal()
+t.hum.cas  # doesn't appear to differ for casual users. same interaction as with total users
+
+
+# temp x windspeed -------------------------------------------------------------
+t.ws <- hour %>% mutate(temp_bin = cut_number(temp, n=4)) %>% 
+  ggplot(aes(x=windspeed, y=tot_users)) + geom_point(alpha=0.1) + geom_smooth() + 
+  facet_wrap(~ temp_bin, labeller = label_both) + 
+  labs(title="Users vs. Windspeed Across Temp Levels", x="Windspeed", y="Total Users") +
+  theme_minimal()
+ws.temp <- hour %>% mutate(ws_bin = cut_number(windspeed, n=4)) %>% 
+  ggplot(aes(x=temp, y=tot_users)) + geom_point(alpha=0.1) + geom_smooth() + 
+  facet_wrap(~ ws_bin, labeller = label_both) + 
+  labs(title="Users vs. Temp Across Windspeed Levels", x="Temp", y="Total Users") +
+  theme_minimal()
+t.ws  
+ws.temp 
+# appears to be little to no interaction
+
+# hum x windspeed
+h.ws <- hour %>% mutate(hum_bin = cut_number(hum, n=4)) %>% 
+  ggplot(aes(x=windspeed, y=tot_users)) + geom_point(alpha=0.1) + geom_smooth() + 
+  facet_wrap(~ hum_bin, labeller = label_both) + 
+  labs(title="Users vs. Windspeed Across Humidity Levels", x="Windspeed", y="Total Users") +
+  theme_minimal()
+ws.h <- hour %>% mutate(ws_bin = cut_number(windspeed, n=4)) %>% 
+  ggplot(aes(x=hum, y=tot_users)) + geom_point(alpha=0.1) + geom_smooth() + 
+  facet_wrap(~ ws_bin, labeller = label_both) + 
+  labs(title="Users vs. Humidity Across Windspeed Levels", x="Temp", y="Total Users") +
+  theme_minimal()
+h.ws  
+ws.h
+# appears to be little to no interaction
+```
+
+
+### Time x Weather Interactions
+
+```{r time-weather-interactions}
+#weather x hour/month/workingday (registered users) ----------------------------
+wth.hr.reg <- ggplot(hour, aes(x=weather, y=registered, fill=hr)) + 
+  geom_boxplot() + theme_minimal()
+wth.mnth.reg <- ggplot(hour, aes(x=weather, y=registered, fill=mnth)) + 
+  geom_boxplot() + theme_minimal()
+wth.wd.reg <- ggplot(hour, aes(x=workingday, y=registered, fill=weather)) + 
+  geom_boxplot() + theme_minimal()
+
+wth.hr.reg / wth.mnth.reg / wth.wd.reg
+
+#weather x hour/month/workingday (casual users) --------------------------------
+wth.hr.cas <- ggplot(hour, aes(x=weather, y=casual, fill=hr)) + 
+  geom_boxplot() + theme_minimal()
+wth.mnth.cas <- ggplot(hour, aes(x=weather, y=casual, fill=mnth)) + 
+  geom_boxplot() + theme_minimal()
+wth.wd.cas <- ggplot(hour, aes(x=workingday, y=casual, fill=weather)) + 
+  geom_boxplot() + theme_minimal()
+
+wth.hr.cas / wth.mnth.cas / wth.wd.cas
+
+# further investigate weather x workingday
+grouped.data <- hour %>% group_by(workingday, weather) %>% 
+  summarize(tot_users=sum(tot_users), reg=sum(registered), cas=sum(casual), n=n())
+wdw.tot <- matrix(data=grouped.data$tot_users, ncol=2, dimnames=list(weather=c(1,2,3), wd=c(0,1)))
+wdw.reg <- matrix(data=grouped.data$reg, ncol=2, dimnames=list(weather=c(1,2,3), wd=c(0,1)))
+wdw.cas <- matrix(data=grouped.data$cas, ncol=2, dimnames=list(weather=c(1,2,3), wd=c(0,1)))
+chisq.test(wdw.tot)
+chisq.test(wdw.reg)
+chisq.test(wdw.cas)
+CramerV(wdw.tot)
+CramerV(wdw.reg)
+CramerV(wdw.cas)
+
+#temp x hour/month/workingday (registered users) -------------------------------
+temp.hr.reg <- hour %>% mutate(temp_bin = cut_number(temp, n=4)) %>% 
+  ggplot(aes(x=hr, y=registered)) + geom_boxplot(show.legend=FALSE) +  
+  facet_wrap(~ temp_bin, labeller = label_both) + 
+  labs(title="Users vs. Hour of Day Across Temp Levels", x="Hour", y="Reg Users") +
+  theme_minimal()
+temp.mnth.reg <- hour %>% mutate(temp_bin = cut_number(temp, n=4)) %>% 
+  ggplot(aes(x=mnth, y=registered)) + geom_boxplot(show.legend=FALSE) + 
+  facet_wrap(~ temp_bin, labeller = label_both) + 
+  labs(title="Users vs. Month Across Temp Levels", x="Hour", y="Reg Users") +
+  theme_minimal()
+temp.wd.reg <- hour %>% mutate(temp_bin = cut_number(temp, n=4)) %>% 
+  ggplot(aes(x=workingday, y=registered)) + geom_boxplot() + 
+  facet_wrap(~ temp_bin, labeller = label_both) + 
+  labs(title="Users vs. Workingday Across Temp Levels", x="Hour", y="Reg Users") +
+  theme_minimal()
+
+temp.hr.reg 
+temp.mnth.reg
+temp.wd.reg
+
+
+#temp x hour/month/workingday (casual users) ------------------------------------
+temp.hr.cas <- hour %>% mutate(temp_bin = cut_number(temp, n=4)) %>% 
+  ggplot(aes(x=hr, y=casual)) + geom_boxplot(show.legend=FALSE) +  
+  facet_wrap(~ temp_bin, labeller = label_both) + 
+  labs(title="Users vs. Hour of Day Across Temp Levels", x="Hour", y="Cas Users") +
+  theme_minimal()
+temp.mnth.cas <- hour %>% mutate(temp_bin = cut_number(temp, n=4)) %>% 
+  ggplot(aes(x=mnth, y=casual)) + geom_boxplot(show.legend=FALSE) + 
+  facet_wrap(~ temp_bin, labeller = label_both) + 
+  labs(title="Users vs. Month Across Temp Levels", x="Hour", y="Cas Users") +
+  theme_minimal()
+temp.wd.cas <- hour %>% mutate(temp_bin = cut_number(temp, n=4)) %>% 
+  ggplot(aes(x=workingday, y=casual)) + geom_boxplot() + 
+  facet_wrap(~ temp_bin, labeller = label_both) + 
+  labs(title="Users vs. Workingday Across Temp Levels", x="Hour", y="Cas Users") +
+  theme_minimal()
+
+temp.hr.cas 
+temp.mnth.cas
+temp.wd.cas
+
+
+# hum x hour/month/workingday  -------------------------------------------------
+hum.hr <- hour %>% mutate(hum_bin = cut_number(hum, n=4)) %>% 
+  ggplot(aes(x=hr, y=tot_users)) + geom_boxplot(show.legend=FALSE) +  
+  facet_wrap(~ hum_bin, labeller = label_both) + 
+  labs(title="Users vs. Hour of Day Across Hum. Levels", x="Hour", y="Total Users") +
+  theme_minimal()
+hum.mnth <- hour %>% mutate(hum_bin = cut_number(hum, n=4)) %>% 
+  ggplot(aes(x=mnth, y=tot_users)) + geom_boxplot(show.legend=FALSE) + 
+  facet_wrap(~ hum_bin, labeller = label_both) + 
+  labs(title="Users vs. Month Across Hum. Levels", x="Hour", y="Total Users") +
+  theme_minimal()
+hum.wd <- hour %>% mutate(hum_bin = cut_number(hum, n=4)) %>% 
+  ggplot(aes(x=workingday, y=tot_users)) + geom_boxplot() + 
+  facet_wrap(~ hum_bin, labeller = label_both) + 
+  labs(title="Users vs. Workingday Across Hum. Levels", x="Hour", y="Total Users") +
+  theme_minimal()
+
+hum.hr
+hum.mnth
+hum.wd
+
+
+
+#windspeed
+ws.hr <- hour %>% mutate(ws_bin = cut_number(windspeed, n=4)) %>% 
+  ggplot(aes(x=hr, y=tot_users)) + geom_boxplot(show.legend=FALSE) +  
+  facet_wrap(~ ws_bin, labeller = label_both) + 
+  labs(title="Users vs. Hour of Day Across Windspeeds", x="Hour", y="Total Users") +
+  theme_minimal()
+ws.mnth <- hour %>% mutate(ws_bin = cut_number(windspeed, n=4)) %>% 
+  ggplot(aes(x=mnth, y=tot_users)) + geom_boxplot(show.legend=FALSE) + 
+  facet_wrap(~ ws_bin, labeller = label_both) + 
+  labs(title="Users vs. Month Across Windspeeds", x="Hour", y="Total Users") +
+  theme_minimal()
+ws.wd <- hour %>% mutate(ws_bin = cut_number(windspeed, n=4)) %>% 
+  ggplot(aes(x=workingday, y=tot_users)) + geom_boxplot() + 
+  facet_wrap(~ ws_bin, labeller = label_both) + 
+  labs(title="Users vs. Workingday Across Windspeeds", x="Hour", y="Total Users") +
+  theme_minimal()
+
+ws.hr
+ws.mnth
+ws.wd
+```
+
+
+
+# ------------------------------------------------------------------------------
+
+# Model Fitting & Analysis
+
+## RQ1 - Demand Predicted by Time
+
+### Initial Model Fitting & Checks
+
+```{r rq1-model}
+# day index for long-term trend line
+hour$day_index <- as.numeric(hour$date - min(hour$date))
+
+# convert hr back into a numeric variable
+hour$hr.num <- as.numeric(as.character(hour$hr))
+hour$mnth <- as.numeric(as.character(hour$mnth))
+
+# fit model --------------------------------------------------------------------
+rq1 <- gam(tot_users ~ day_index + workingday +
+             s(dayofyr, bs="cc", k=12) +
+             s(hr.num, by=workingday, bs="cc", k=24), 
+           knots=list(dayofyr=c(0.5, 366.5), hr.num=c(-0.5,23.5)),
+           data=hour, family = mgcv::nb(), method = "REML")
+
+# check model ------------------------------------------------------------------
+cat("\n ========== Model Summary ============\n")
+summary(rq1)
+cat("\n ============= GAM Check ============\n")
+gam.check(rq1)
+cat("\n ============= Plot Effects ============\n")
+plot(rq1)
+cat("\n ============ Concurvity ==============\n")
+concurvity(rq1, full=TRUE)
+concurvity(rq1, full=FALSE)
+cat("\n ========= Residual Autocorrelation =========\n")
+acf_resid(rq1)
+cat("Lag 1 autocorrelation in the residuals: ", start_value_rho(rq1))
+
+#look at residuals & fitted values ---------------------------------------------
+hour$rq1.fit <- fitted(rq1)
+hour$rq1.res <- residuals(rq1, type="pearson")
+plot(hour$rq1.fit, hour$rq1.res, main="RQ1 Pearson Residuals vs. Fitted")
+hist(hour$rq1.res, breaks=50, main="RQ1 Pearson Residuals")
+
+cat("\n ========= Overall Observed vs. Predicted Users ========= \n")
+hour %>% summarize(obs.tot = sum(tot_users), 
+                   pred.tot = sum(rq1.fit), 
+                   ratio = obs.tot/pred.tot)
+
+
+
+# residuals vs. predictors -----------------------------------------------------
+# residuals by timestamp
+resid.ts <- ggplot(hour, aes(x=timestamp, y=rq1.res, color=abs(rq1.res)>3)) + 
+  geom_point(alpha=0.1) + geom_smooth() + geom_hline(aes(yintercept=0), color="green3") +
+  labs(x="Time",y="Residual",title="Residuals Over Time")
+resid.ts
+
+# residuals by month
+resid.mnth <- ggplot(hour, aes(x=mnth, y=rq1.res)) + geom_point() + geom_smooth() +
+  labs(title="Residuals by Month")
+resid.mnth
+
+# residuals by year
+resid.yr <- ggplot(hour, aes(x=yr, y=rq1.res)) + geom_boxplot() +
+  labs(title="Residuals YOY")
+resid.yr
+
+# residuals by hour x workingday
+resid.hr1 <- ggplot(hour, aes(x = workingday, y = rq1.res, fill = hr)) + 
+  geom_boxplot(show.legend=FALSE) + geom_hline(yintercept=0) +
+  labs(title = "Distribution of Residuals by Hour x Workingday Combo",
+       x = "Working Day", y = "Residuals") +  theme_minimal()
+
+resid.hr2 <- ggplot(hour, aes(x=hr.num, y=rq1.res, color=workingday)) +
+  geom_point(alpha=0.1) + geom_smooth() + 
+  labs(title="Residuals by Hour of Day")
+
+hr.wd.summary <- hour %>% group_by(hr.num, workingday) %>% 
+  summarize(obs.tot = sum(tot_users), pred.tot = sum(rq1.fit), 
+            ratio = obs.tot/pred.tot, med.res = median(rq1.res), .groups = "drop")
+resid.hr3 <- ggplot(hr.wd.summary, aes(x=hr.num, y=med.res, color=workingday)) +
+  geom_hline(yintercept=0) + geom_line() + geom_point() + 
+  labs(x="Hour",y="Median Residual", title="Median Residual by Hour x Workingday Combo")
+resid.hr4 <- ggplot(hr.wd.summary, aes(x=hr.num, y=ratio, color=workingday)) +
+  geom_hline(yintercept=1) + geom_line() + geom_point() +
+  labs(x="Hour",y="Ratio of Obs/Fit Users", title="Obs/Fit Ratio by Hour x Workingday Combo")
+
+resid.hr1
+resid.hr2
+resid.hr3
+resid.hr4
+```
+
+
+
+### Re-Fit with AR1 Errors
+
+```{r rq1-ar1}
+# Boolean Vector - Start new AR1 series after the missing hours
+hour$series.start <- c(TRUE, diff(hour$timestamp) != 1)
+# check series.start
+# data.frame(series.start = head(hour$timestamp[hour$series.start==TRUE]),
+#            is.missing = head(is.missing$timestamp))
+
+# lag1 autocorrelation
+r <- start_value_rho(rq1)
+
+rq1.ar1 <- bam(tot_users ~ day_index + workingday + 
+                 s(dayofyr, bs = "cc", k = 12) + 
+                 s(hr.num, by = workingday, bs = "cc", k = 24), 
+               family = mgcv::nb(), data = hour, method = "fREML", 
+               discrete=TRUE, rho = r, AR.start = series.start,
+               knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)))
+
+
+cat("\n ===== Did AR(1) Errors Improve Model Fit / Assumptions? ===== \n")
+acf_resid(rq1)
+acf_resid(rq1.ar1)
+summary(rq1)$s.table
+summary(rq1.ar1)$s.table
+plot(rq1)
+plot(rq1.ar1)
+
+cat("\n ====== Check Model Assumptions ====== \n")
+gam.check(rq1.ar1)
+concurvity(rq1.ar1)
+
+
+```
+
+### Final RQ1 Model Results
+
+```{r rq1-results}
+cat("\n ===== RQ1 Model Component Significance ===== \n")
+anova(rq1.ar1)
+summary(rq1.ar1)
+
+cat("\n ==== RQ1 Model Coefficients, Effects, and CI's ===== \n")
+coef.tab <- as.data.frame(summary(rq1.ar1)$p.table)
+coef.tab$lower <- coef.tab$Estimate - 1.96*coef.tab$`Std. Error`
+coef.tab$upper <- coef.tab$Estimate + 1.96*coef.tab$`Std. Error`
+coef.tab$mult.eff <- exp(coef.tab$Estimate)
+coef.tab$mult.eff.lower <- exp(coef.tab$lower)
+coef.tab$mult.eff.upper <- exp(coef.tab$upper)
+round(coef.tab,4)
+
+
+cat("\n ======== Effects by Hour x Workingday ====== \n")
+cat("\n ====== (Holding Time of Year Constant) ===== \n")
+pred.hr <- expand.grid(hr.num = 0:23, workingday=factor(c(0,1)),
+                       day_index = max(hour$day_index),
+                       dayofyr = median(hour$dayofyr))
+
+predictions <- predict(rq1.ar1, newdata=pred.hr, type="link", se.fit=TRUE)
+pred.hr <- pred.hr %>% mutate(hr.num = hr.num,
+                              fit = exp(predictions$fit),
+                              lower = exp(predictions$fit - 1.96*predictions$se.fit),
+                              upper = exp(predictions$fit + 1.96*predictions$se.fit),
+                              workingday=factor(workingday, levels=c("0","1"),
+                                                labels=c("Non-Work Day", "Work Day")))
+
+ggplot(pred.hr, aes(x=hr.num, y=fit, color=workingday, fill=workingday)) +
+  geom_ribbon(aes(ymin=lower, ymax=upper), alpha=0.3, color=NA) +
+  geom_line(linewidth=1.2) + geom_point(size=1.8) +
+  scale_x_continuous(breaks=seq(0,23,2)) +
+  scale_color_viridis_d(option="turbo", end=0.85) +
+  scale_fill_viridis_d(option="turbo", end=0.85) +
+  labs(title="Predicted Bike Rentals by Type of Day & Hour",
+       x="Hour of Day", y="Predicted Rentals per Hour") +
+  theme_minimal(base_size=13) + theme(legend.position = "top", panel.grid = element_blank())
+
+cat("\n ====== Seasonal Effect Throughout a Year ====== \n")
+cat("\n ========= (At Noon on a Working Day) ========== \n")
+
+pred.seas <- data.frame(dayofyr = seq(0,366,1),
+                        day_index = max(hour$day_index),
+                        hr.num = 12,
+                        workingday = factor(1))
+predictions <- predict(rq1.ar1, newdata=pred.seas, type="terms", se.fit=TRUE)
+pred.seas <- pred.seas %>% mutate(
+  fit = predictions$fit[,"s(dayofyr)"],
+  se = predictions$se.fit[,"s(dayofyr)"],
+  effect = exp(fit),
+  lower = exp(fit - 1.96*se),
+  upper = exp(fit + 1.96*se)
+)
+
+ggplot(pred.seas, aes(x=dayofyr, y=effect)) +
+  geom_hline(yintercept=1, linetype="dashed", color="gray") +
+  geom_vline(xintercept=c(31,59,90,120,151,181,212,243,273,304,334), color="gray90") +
+  geom_ribbon(aes(ymin=lower, ymax=upper), alpha=0.3, fill="steelblue") +
+  geom_line(color="steelblue4", linewidth=1.2) +
+  scale_x_continuous(breaks=c(15,43,74,104,135,165,196,227,257,288,318,349),
+                     labels=c("J","F","M","A","M","J","J","A","S","O","N","D")) +
+  labs(title="Seasonal Effect Across a Calendar Year",
+       subtitle="(Multiplicative Effect by Day Compared to Jan. 1st)", 
+       x="Day of Year", y="Relative Seasonal Effect") +
+  theme_minimal(base_size=13) + theme(panel.grid = element_blank())
+
+
+cat("\n ===== Predicted Users by Hour x Workingday x Week ===== \n")
+pred.all <- expand.grid(hr.num=0:23, workingday=factor(c(0,1)),
+                         day_index = max(hour$day_index),
+                         dayofyr = seq(0,366, length.out=52))
+
+predictions <- predict(rq1.ar1, newdata=pred.all, type="response")
+pred.all <- pred.all %>% mutate(fit = predictions,
+                                workingday = factor(workingday,
+                                                    levels=c("0","1"),
+                                                    labels=c("Non-Work Day","Work Day")))
+
+ggplot(pred.all, aes(x=hr.num, y=dayofyr, fill=fit)) +
+  geom_tile() + facet_wrap(~workingday) +
+  scale_fill_viridis_c(option="turbo", name="Predicted Rentals") +
+  scale_x_continuous(breaks=seq(0,23,4)) +
+  labs(title="Predicted Hourly Bike Rentals Throughout the Year",
+       subtitle="(Separate Patterns for Work / Non-Work Days)",
+       x="Hour of Day", y="Day of Year") +
+  theme_minimal(base_size=13) + theme(panel.grid=element_blank(), 
+                                      legend.position="right")
+
+
+cat("\n ==================== Long-Term Demand Trend ========================== \n")
+cat("\n ===== Predicted rentals over time holding all variables constant ===== \n")
+cat("\n================ (Working day at noon mid-year) ======================= \n")
+pred.trend <- data.frame(day_index = seq(1,max(hour$day_index),7),
+                         dayofyr = median(hour$dayofyr),
+                         hr.num = 12,
+                         workingday = factor(1))
+predictions <- predict(rq1.ar1, newdata=pred.trend, type="link", se.fit=TRUE)
+pred.trend <- pred.trend %>% mutate(fit = exp(predictions$fit),
+                                    lower = exp(predictions$fit - 1.96*predictions$se.fit),
+                                    upper = exp(predictions$fit + 1.96*predictions$se.fit))
+
+ggplot(pred.trend, aes(x=day_index, y=fit)) +
+  geom_ribbon(aes(ymin=lower, ymax=upper), fill="steelblue", alpha=0.2) +
+  geom_line(color="steelblue4", linewidth=1.2) +
+  labs(title="Long-Term Trend in Demand", subtitle="Predicted Rentals at Noon on a Work Day",
+       x="Day Index \n (0 = 1/1/ , ... , 731 = 12/31/2012)", y="Predicted Rentals") +
+  theme_minimal(base_size=13) + theme(panel.grid.minor=element_blank())
+```
+
+
+# ------------------------------------------------------------------------------
+
+
+## RQ2 - Demand Predicted by Time & Weather
+
+```{r rq2-model}
+# fit model --------------------------------------------------------------------
+rq2 <- gam(tot_users ~ day_index + workingday + 
+             s(dayofyr, bs="cc", k=12) + 
+             s(hr.num, by=workingday, bs="cc", k=24) + 
+             weather + te(temp, hum), 
+           knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+           data=hour, family = nb(), method = "REML")
+
+r <- start_value_rho(rq2)
+
+rq2.ar1 <- bam(tot_users ~ day_index + workingday + 
+                 s(dayofyr, bs = "cc", k=12) +
+                 s(hr.num, by=workingday, bs="cc", k=24) + 
+                 weather + te(temp, hum), 
+               knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+               data = hour, family = mgcv::nb(), discrete=TRUE, 
+               method = "fREML", rho = r, AR.start=series.start)
+
+
+
+# check model ------------------------------------------------------------------
+cat("\n ========== Model Summary ============\n")
+anova(rq2.ar1)
+summary(rq2.ar1)
+cat("\n ============= GAM Check ============\n")
+gam.check(rq2.ar1)
+cat("\n ============= Plot Effects ============\n")
+plot(rq2.ar1)
+cat("\n ============ Concurvity ==============\n")
+concurvity(rq2.ar1, full=TRUE)
+concurvity(rq2.ar1, full=FALSE)
+cat("\n ========= Residual Autocorrelation =========\n")
+acf_resid(rq2.ar1)
+cat("Lag 1 autocorrelation in the residuals: ", start_value_rho(rq2.ar1))
+```
+
+### Investigate Concurvity Issues
+
+```{r rq2-concurvity}
+# which term is responsible for concurvity with te(temp, hum) ?
+
+# fit without weather ---------------------------------------------------------
+rq2.noweather <- gam(tot_users ~ day_index + workingday + 
+             s(dayofyr, bs="cc", k=12) + 
+             s(hr.num, by=workingday, bs="cc", k=24) + 
+             te(temp, hum), 
+           knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+           data=hour, family = nb(), method = "REML")
+r <- start_value_rho(rq2.noweather)
+rq2.noweather.ar1 <- bam(tot_users ~ day_index + workingday + 
+             s(dayofyr, bs="cc", k=12) + 
+             s(hr.num, by=workingday, bs="cc", k=24) + 
+             te(temp, hum), 
+           knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+           data=hour, family = nb(), method = "fREML", discrete=TRUE,
+           rho=r, AR.start=series.start)
+
+cat("\n Concurvity - GAM (no AR1) - No Weather:\n")
+concurvity(rq2.noweather, full=FALSE)
+cat("\n Concurvity - BAM (AR1) - No Weather:\n")
+concurvity(rq2.noweather.ar1, full=FALSE)
+
+
+# fit without te(temp, hum) ----------------------------------------------------
+rq2.noth <- gam(tot_users ~ day_index + workingday + 
+                s(dayofyr, bs="cc", k=12) +
+             s(hr.num, by=workingday, bs="cc", k=24) + 
+             weather, 
+           knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+           data=hour, family = nb(), method = "REML")
+r <- start_value_rho(rq2.noth)
+rq2.noth.ar1 <- bam(tot_users ~ day_index + workingday + 
+                      s(dayofyr, bs="cc", k=12) +
+             s(hr.num, by=workingday, bs="cc", k=24) + 
+             weather, 
+           knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+           data=hour, family = nb(), method = "fREML", discrete=TRUE,
+           rho=r, AR.start=series.start)
+
+cat("\n Concurvity - GAM (no AR1) - No Temp/Hum:\n")
+concurvity(rq2.noth, full=FALSE)
+cat("\n Concurvity - BAM (AR1) - No Temp/Hum:\n")
+concurvity(rq2.noth.ar1, full=FALSE)
+
+summary(rq2.noth.ar1)
+
+
+# use temperature anomaly instead of tempxhum ----------------------------------
+r <- mean(start_value_rho(rq2.noweather), start_value_rho(rq2.noth))
+ta <- bam(temp ~ te(dayofyr, hr.num, bs = c("cc", "cc"), k = c(12, 12)),
+          knots = list(doy = c(0.5, 366.5), hr = c(-0.5, 23.5)),
+          data=hour, method = "fREML", discrete = TRUE,
+          rho = r, AR.start = series.start)
+
+hour$temp.anom <- hour$temp - as.numeric(predict(ta, hour))
+
+rq2.ta <- gam(tot_users ~ day_index + workingday + 
+                s(dayofyr, bs="cc", k=12) +
+                s(hr.num, by=workingday, bs="cc", k=24) + 
+                weather + s(temp.anom, k=6), 
+           knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+           data=hour, family = nb(), method = "REML")
+r <- start_value_rho(rq2.ta)
+rq2.ta.ar1 <- bam(tot_users ~ day_index + workingday + 
+                    s(dayofyr, bs="cc", k=12) +
+                    s(hr.num, by=workingday, bs="cc", k=24) + 
+                    weather + s(temp.anom, k=6), 
+           knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+           data=hour, family = nb(), method = "fREML", discrete=TRUE,
+           rho=r, AR.start=series.start)
+
+concurvity(rq2.ta.ar1, full=FALSE)
+
+summary(rq2.ta.ar1)
+```
+
+### Final RQ2 Model Results
+
+```{r rq2-results}
+cat("\n ===== Re-Check Model Assumptions ===== \n")
+gam.check(rq2.noth.ar1)
+acf_resid(rq2.noth.ar1)
+
+cat("\n ===== RQ2 Model Component Significance ===== \n")
+anova(rq2.noth.ar1)
+
+cat("\n ==== RQ2 Model Coefficients, Effects, and CI's ===== \n")
+coef.tab <- as.data.frame(summary(rq2.noth.ar1)$p.table)
+coef.tab$lower <- coef.tab$Estimate - 1.96*coef.tab$`Std. Error`
+coef.tab$upper <- coef.tab$Estimate + 1.96*coef.tab$`Std. Error`
+coef.tab$mult.eff <- exp(coef.tab$Estimate)
+coef.tab$mult.eff.lower <- exp(coef.tab$lower)
+coef.tab$mult.eff.upper <- exp(coef.tab$upper)
+round(coef.tab,5)
+
+
+cat("\n ======== Effects by Hour x Workingday ====== \n")
+cat("\n ====== (Holding Time of Year Constant) ===== \n")
+pred.hr <- expand.grid(hr.num = 0:23, workingday=factor(c(0,1)),
+                       day_index = max(hour$day_index),
+                       dayofyr = median(hour$dayofyr),
+                       weather = factor(c(1,2,3)))
+
+predictions <- predict(rq2.noth.ar1, newdata=pred.hr, type="link", se.fit=TRUE)
+pred.hr <- pred.hr %>% mutate(fit = exp(predictions$fit),
+                              lower = exp(predictions$fit - 1.96*predictions$se.fit),
+                              upper = exp(predictions$fit + 1.96*predictions$se.fit),
+                              workingday=factor(workingday, levels=c("0","1"),
+                                                labels=c("Non-Work Day", "Work Day")),
+                              weather=factor(weather, levels=c("1","2","3"),
+                                             labels=c("Clear","Light Precip", "Heavy Precip")))
+
+ggplot(pred.hr, aes(x=hr.num, y=fit, color=workingday, fill=workingday)) +
+  geom_ribbon(aes(ymin=lower, ymax=upper), alpha=0.3, color=NA) +
+  geom_line(linewidth=1.2) + geom_point(size=1.8) +
+  scale_x_continuous(breaks=seq(0,23,2)) +
+  scale_color_viridis_d(option="turbo", end=0.85) +
+  scale_fill_viridis_d(option="turbo", end=0.85) +
+  facet_wrap(~weather) +
+  labs(title="Predicted Bike Rentals by Type of Day & Hour",
+       x="Hour of Day", y="Predicted Rentals per Hour") +
+  theme_minimal(base_size=13) + theme(legend.position = "top", panel.grid = element_blank())
+
+
+cat("\n ===== Predicted Users by Hour x Workingday x Week x Weather ===== \n")
+pred.all <- expand.grid(hr.num = 0:23, workingday = factor(c(0,1)),
+                         day_index = max(hour$day_index),
+                         dayofyr = seq(0,366, length.out=52),
+                        weather = factor(c(1,2,3)))
+
+predictions <- predict(rq2.noth.ar1, newdata=pred.all, type="response")
+pred.all <- pred.all %>% mutate(workingday = factor(workingday,
+                                                    levels=c("0","1"),
+                                                    labels=c("Non-Work Day","Work Day")),
+                                weather = factor(weather, levels=c("1","2","3"),
+                                                 labels=c("Clear","Light Precip","Heavy Precip")),
+                                fit = predictions)
+
+ggplot(pred.all, aes(x=hr.num, y=dayofyr, fill=fit)) +
+  geom_tile() + facet_wrap(~workingday + weather) +
+  scale_fill_viridis_c(option="turbo", name="Predicted Rentals") +
+  scale_x_continuous(breaks=seq(0,23,4)) +
+  labs(title="Predicted Hourly Bike Rentals Throughout the Year",
+       subtitle="(Separate Patterns for Work / Non-Work Days)",
+       x="Hour of Day", y="Day of Year") +
+  theme_minimal(base_size=13) + theme(panel.grid=element_blank(), 
+                                      legend.position="right")
+```
+
+## RQ3 - Does Weather Effect Differ by Time of Year or Work/Non-Work Day?
+
+```{r rq3-model}
+# fit 1 - weather * workingday interaction? ------------------------------------
+rq3 <- gam(tot_users ~ day_index + workingday + weather + weather*workingday +
+             s(hr.num, by=workingday, bs="cc", k=24) +
+             s(dayofyr, bs = "cc", k=12), 
+           knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)), 
+           data = hour, family = nb(), method = "REML")
+
+r <- start_value_rho(rq3)
+rq3.ar1 <- bam(tot_users ~ day_index + workingday + weather + weather*workingday +
+                 s(hr.num, by=workingday, bs="cc", k=24) +
+                 s(dayofyr, bs = "cc", k=12), 
+               knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)), 
+               data = hour, family = nb(), method = "fREML", discrete=TRUE,
+               rho=r, AR.start=series.start)
+anova(rq3.ar1)
+concurvity(rq3.ar1, full=FALSE)
+gam.check(rq3.ar1)
+acf_resid(rq3.ar1)
+
+
+
+# fit 2 - weather * dayofyr interaction? ---------------------------------------
+rq3b <- gam(tot_users ~ day_index + workingday +
+                        s(dayofyr, by=weather, bs="cc", k=12) +
+                        s(hr.num, by=workingday, bs="cc", k=24) +
+                        weather,
+                      knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+                      data=hour, family=nb(), method="REML")
+r <- start_value_rho(rq3b)
+rq3b.ar1 <- bam(tot_users ~ day_index + workingday +
+                        s(dayofyr, by=weather, bs="cc", k=12) +
+                        s(hr.num, by=workingday, bs="cc", k=24) +
+                        weather,
+                      knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+                      data=hour, family=nb(), method="fREML", discrete=TRUE,
+                      rho=r, AR.start=series.start)
+anova(rq3b.ar1)
+plot(rq3b.ar1)
+
+
+cat("\n ===== Predicted Users by Work Day x Time of Year x Weather (at 5PM) ===== \n")
+
+
+
+
+# plot using s(dayofyr, by=weather) model --------------------------------------
+pred.all <- expand.grid(hr.num = 17, workingday = factor(c(0,1)),
+                         day_index = max(hour$day_index),
+                         dayofyr = seq(0,366, length.out=52),
+                        weather = factor(c(1,2,3)))
+predictions <- predict(rq3b.ar1, newdata=pred.all, type="link", se.fit=TRUE)
+pred.all <- pred.all %>% mutate(workingday = factor(workingday,
+                                                    levels=c("0","1"),
+                                                    labels=c("Non-Work Day","Work Day")),
+                                weather = factor(weather, levels=c("1","2","3"),
+                                                 labels=c("Clear","Light Precip","Heavy Precip")),
+                                fit = exp(predictions$fit),
+                                lower=exp(predictions$fit - 1.96*predictions$se.fit),
+                                upper = exp(predictions$fit + 1.96*predictions$se.fit))
+
+ggplot(pred.all, aes(x=dayofyr, y=fit, color=weather, fill=weather)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.1, color=NA) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ workingday) +
+  scale_color_manual(values=c(
+    "Clear" = "#2878B5","Light Precip" = "#E69F00","Heavy Precip" = "#C44E52")) +
+  scale_fill_manual(values=c(
+    "Clear" = "#2878B5", "Light Precip" = "#E69F00", "Heavy Precip" = "#C44E52")) +
+  labs(title = "Predicted 5 PM Demand Across the Year by Day Type and Weather", 
+       x = "Day of Year", y = "Predicted Number of Users") +
+  scale_x_continuous(breaks = seq(0, 366, by = 30)) +
+  theme_minimal(base_size = 13) +
+  theme(panel.grid.minor = element_blank(), legend.position="bottom")
+
+
+
+# plot using s(dayofyear) model ------------------------------------------------
+pred.all <- expand.grid(hr.num = 17, workingday = factor(c(0,1)),
+                         day_index = max(hour$day_index),
+                         dayofyr = seq(0,366, length.out=52),
+                        weather = factor(c(1,2,3)))
+predictions <- predict(rq2.noth.ar1, newdata=pred.all, type="link", se.fit=TRUE)
+pred.all <- pred.all %>% mutate(workingday = factor(workingday,
+                                                    levels=c("0","1"),
+                                                    labels=c("Non-Work Day","Work Day")),
+                                weather = factor(weather, levels=c("1","2","3"),
+                                                 labels=c("Clear","Light Precip","Heavy Precip")),
+                                fit = exp(predictions$fit),
+                                lower=exp(predictions$fit - 1.96*predictions$se.fit),
+                                upper = exp(predictions$fit + 1.96*predictions$se.fit))
+
+ggplot(pred.all, aes(x=dayofyr, y=fit, color=weather, fill=weather)) +
+  geom_ribbon(aes(ymin = lower, ymax = upper), alpha = 0.1, color=NA) +
+  geom_line(linewidth = 1) +
+  facet_wrap(~ workingday) +
+  scale_color_manual(values=c(
+    "Clear" = "#2878B5","Light Precip" = "#E69F00","Heavy Precip" = "#C44E52")) +
+  scale_fill_manual(values=c(
+    "Clear" = "#2878B5", "Light Precip" = "#E69F00", "Heavy Precip" = "#C44E52")) +
+  labs(title = "Predicted 5 PM Demand Across the Year by Day Type and Weather", 
+       x = "Day of Year", y = "Predicted Number of Users") +
+  scale_x_continuous(breaks = seq(0, 366, by = 30)) +
+  theme_minimal(base_size = 13) +
+  theme(panel.grid.minor = element_blank(), legend.position="bottom")
+
+```
+
+## RQ4 - Do the Effects Differ by User Type?
+
+```{r rq4-model}
+# fit models -------------------------------------------------------------------
+rq4.reg <- gam(registered ~ day_index + workingday + weather +
+                 s(dayofyr, bs="cc", k=12) +
+                 s(hr.num, by=workingday, bs="cc", k=24), 
+               knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+               data=hour, family = nb(), method = "REML")
+rq4.cas <- gam(casual ~ day_index + workingday + weather +
+                 s(dayofyr, bs="cc", k=12) +
+                 s(hr.num, by=workingday, bs="cc", k=24), 
+               knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+               data=hour, family = nb(), method = "REML")
+
+r.reg <- start_value_rho(rq4.reg)
+r.cas <- start_value_rho(rq4.cas)
+
+rq4.reg.ar1 <- bam(registered ~ day_index + workingday + weather +
+                      s(dayofyr, bs="cc", k=12) +
+                      s(hr.num, by=workingday, bs="cc", k=24), 
+                    knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+                    data=hour, family = nb(), method = "fREML", discrete=TRUE,
+                    rho=r.reg, AR.start=series.start)
+rq4.cas.ar1 <- bam(casual ~ day_index + workingday + weather +
+                      s(dayofyr, bs="cc", k=12) +
+                      s(hr.num, by=workingday, bs="cc", k=24), 
+                    knots = list(dayofyr = c(0.5, 366.5), hr.num = c(-0.5, 23.5)),
+                    data=hour, family = nb(), method = "fREML", discrete=TRUE,
+                    rho=r.cas, AR.start=series.start)
+
+# check assumptions ------------------------------------------------------------
+cat("\n ============= GAM Check ============\n")
+gam.check(rq4.reg.ar1)
+gam.check(rq4.cas.ar1)
+
+cat("\n ============ Concurvity ==============\n")
+concurvity(rq4.reg.ar1, full=FALSE)
+concurvity(rq4.cas.ar1, full=FALSE)
+
+cat("\n ========= Residual Autocorrelation =========\n")
+acf_resid(rq4.reg.ar1)
+acf_resid(rq4.cas.ar1)
+```
+
+### Model Results
+
+```{r rq4-results}
+cat("\n ========== Model Summaries ============\n")
+anova(rq4.reg.ar1)
+anova(rq4.cas.ar1)
+
+summary(rq4.reg.ar1)
+summary(rq4.cas.ar1)
+
+cat("\n ============= Plot Effects ============\n")
+plot(rq4.reg.ar1, scheme=2)
+plot(rq4.cas.ar1, scheme=2)
+
+
+
+
+
+
+pred.hr <- expand.grid(hr.num = 0:23, workingday = factor(c(0,1)),
+                       day_index = max(hour$day_index),
+                       dayofyr = median(hour$dayofyr),
+                       weather = factor(1))
+
+pred.hr$registered <- predict(rq4.reg.ar1, newdata = pred.hr, type = "response")
+
+pred.hr$casual <- predict(rq4.cas.ar1, newdata = pred.hr, type = "response")
+
+pred.hr.long <- pred.hr %>% pivot_longer(cols = c(registered, casual),
+                                         names_to = "user_type",
+                                         values_to = "predicted") %>%
+  mutate(workingday = factor(workingday, levels = c("0", "1"), 
+                             labels = c("Non-Work Day", "Work Day")))
+
+ggplot(pred.hr.long, aes(x = hr.num, y = predicted, color = user_type)) +
+  geom_line(linewidth = 1.1) +
+  facet_wrap(~workingday) +
+  scale_color_manual(
+    values = c("registered" = "#2166AC", "casual" = "#B2182B"),
+    labels = c("Casual", "Registered")) +
+  labs(x = "Hour of Day", y = "Predicted Users", color = "User Type",
+    title = "Predicted Hourly Demand by User Type") +
+  theme_minimal()
+
+
+
+
+
+
+
+
+pred.season <- expand.grid(
+  dayofyr = seq(1, 366, length.out = 200),
+  hr.num = 12,
+  workingday = factor("0", levels = c("0", "1")),
+  day_index = median(hour$day_index),
+  weather = factor("1", levels = levels(hour$weather))
+)
+
+pred.season$registered <- predict(
+  rq4.reg.ar1, newdata = pred.season, type = "response"
+)
+
+pred.season$casual <- predict(
+  rq4.cas.ar1, newdata = pred.season, type = "response"
+)
+
+pred.season.long <- pred.season %>%
+  pivot_longer(
+    cols = c(registered, casual),
+    names_to = "user_type",
+    values_to = "predicted"
+  )
+
+ggplot(pred.season.long,
+       aes(x = dayofyr, y = predicted, color = user_type)) +
+  geom_line(linewidth = 1.1) +
+  scale_color_manual(
+    values = c("registered" = "#2166AC", "casual" = "#B2182B"),
+    labels = c("Casual", "Registered")
+  ) +
+  labs(
+    x = "Day of Year",
+    y = "Predicted Users",
+    color = "User Type",
+    title = "Seasonal Patterns in Registered and Casual Demand"
+  ) +
+  theme_minimal()
+
+
+
+
+
+
+
+
+
+pred.hr.long <- pred.hr.long %>%
+  group_by(user_type, workingday) %>%
+  mutate(relative_demand = predicted / mean(predicted)) %>%
+  ungroup()
+
+ggplot(pred.hr.long,
+       aes(x = hr.num, y = relative_demand, color = user_type)) +
+  geom_line(linewidth = 1.1) +
+  geom_hline(yintercept = 1, linetype = "dashed", color = "gray50") +
+  facet_wrap(~workingday) +
+  scale_color_manual(
+    values = c("registered" = "#2166AC", "casual" = "#B2182B"),
+    labels = c("Casual", "Registered")
+  ) +
+  labs(
+    x = "Hour of Day",
+    y = "Relative Predicted Demand",
+    color = "User Type",
+    title = "Relative Daily Demand Patterns by User Type"
+  ) +
+  theme_minimal()
+
+
+
+
+
+
+
+
+pred.weather <- expand.grid(
+  weather = factor(c(1,2,3)),
+  hr.num = 12,
+  workingday = factor("0", levels = c("0", "1")),
+  day_index = max(hour$day_index),
+  dayofyr = median(hour$dayofyr)
+)
+
+pred.weather$registered <- predict(
+  rq4.reg.ar1, newdata = pred.weather, type = "response"
+)
+
+pred.weather$casual <- predict(
+  rq4.cas.ar1, newdata = pred.weather, type = "response"
+)
+
+pred.weather.long <- pred.weather %>%
+  pivot_longer(
+    cols = c(registered, casual),
+    names_to = "user_type",
+    values_to = "predicted"
+  ) %>%
+  mutate(
+    weather = factor(
+      weather,
+      levels = c("1", "2", "3"),
+      labels = c("Clear", "Light Precip", "Heavy Precip")
+    )
+  )
+
+ggplot(pred.weather.long,
+       aes(x = weather, y = predicted, color = user_type,
+           group = user_type)) +
+  geom_point(size = 3, position = position_dodge(width = 0.2)) +
+  geom_line(position = position_dodge(width = 0.2)) +
+  scale_color_manual(
+    values = c("registered" = "#2166AC", "casual" = "#B2182B"),
+    labels = c("Casual", "Registered")
+  ) +
+  labs(
+    x = "Weather",
+    y = "Predicted Users",
+    color = "User Type",
+    title = "Predicted Demand Across Weather Conditions"
+  ) +
+  theme_minimal()
+```
+
+
+## RQ5 - How Accurately Can We Predict Demand 1 Week Out?
+
+Testing 3 models: GAM (without AR1 errors), BAM (with AR1 errors), and XGBoost
+
+Using an expanding window - Train the model on the first year initially, then test on the following week. Expand the window to that week, then test on the next week, etc. - This would mimic how the client could use the model for planning purposes.
+
+For each model, I also tested 2 methods of handling the two user types, similar to the fittings in RQ4 above.
+1. Two separate models fit for each user type, then the totals from each model were summed.
+2. One model was fit with user type as a factor (two rows per hour), and the total for each hour (the sum of the two rows) was used as the response.
+
+Lags and train/test windows take into account the missing hours so that days are not split between training and test sets.
+
+I also ran this twice, once using weather predictors and once without to see how much accuracy the weather forecast adds to the model. This is something to take in mind for the client, since they would be using an uncertain weather forecast to make decisions. The client may wish to use the model without weather predictors if the gain in accuracy using observed weather is not enough to make up for the uncertainty of a future forecast.
+
+
+
+```{r rq5}
+set.seed(647)
+
+# set parameters ---------------------------------------------------------------
+INITIAL_DAYS <- 365    # first training window 
+HORIZON_DAYS <- 7     # forecast the next __ days
+STEP_DAYS    <- 7     # origin moves forward 7 days per fold (~52 folds)
+USE_OFFSET   <- TRUE   # xgb predicts the ratio to the recent level (base_margin)
+                       # helps trees cope with the 2011 -> 2012 growth
+
+NTHREADS     <- max(1, parallel::detectCores() - 1)  # don't overpower CPU!! 
+NMAX   <- 800
+PARAMS <- list(objective = "count:poisson",    #closest available to nb
+               learning_rate = 0.03,   #slow learning for better generalization
+               min_child_weight = 5,  #keep from overfitting hours with very few users
+               colsample_bytree = 0.8,  #keep 1 predictor from dominating every tree
+               nthread = NTHREADS)
+
+LAG1  <- HORIZON_DAYS * 24     #smallest lag possible without splitting days
+KNOTS <- list(hr = c(-0.5, 23.5), doy = c(0.5, 366.5))   # cyclic smooths wrap around
+
+# prepare datasets -------------------------------------------------------------
+
+#select predictors
+base <- hour %>% transmute(date = date, 
+                           hr = hr.num, 
+                           dt = as.POSIXct(format(date), tz = "UTC") + hr * 3600,
+                           doy = dayofyr, 
+                           month = as.integer(as.character(mnth)),
+                           dow = as.integer(as.character(DOW)),
+                           workingday = workingday, holiday=holiday, 
+                           weather3 = factor(weather, levels=c("1","2","3")),
+                           workingday_n = as.integer(workingday=="1"),
+                           holiday_n = as.integer(holiday=="1"),
+                           weather_n = as.integer(as.character(weather3)),
+                           temp, hum, windspeed, casual, registered, tot_users)
+
+T0   <- min(base$date)
+base <- base %>% mutate(t = as.numeric(date - T0) / 365)   # linear trend, in years
+
+# long format for pooled model
+raw <- base %>%
+  dplyr::select(-tot_users) %>%
+  pivot_longer(c(casual, registered), names_to = "type", values_to = "y") %>%
+  mutate(type = factor(type))
+
+# # match format of long model, but just use total users
+# total_d <- base %>%
+#   mutate(type = factor("total"), y = tot_users) %>%
+#   dplyr::select(-casual, -registered, -tot_users)
+
+
+
+
+# define the splits ------------------------------------------------------------
+
+all_days <- tibble(date = seq(min(base$date), max(base$date), by = "day"))
+
+splits <- rolling_origin(
+  all_days,
+  initial    = INITIAL_DAYS,
+  assess     = HORIZON_DAYS,
+  skip       = STEP_DAYS - 1,
+  cumulative = TRUE            # TRUE = expanding
+)
+
+folds <- map(splits$splits, \(s) list(train = rsample::analysis(s)$date,
+                                      test  = rsample::assessment(s)$date))
+names(folds) <- sprintf("fold%02d", seq_along(folds))
+
+
+# define functions for predictors ----------------------------------------------
+
+# LAGGED DATA:
+lag_feats <- function(g) {
+  #get full grid from 1st to last hr, including missings
+  grid <- tibble(dt = seq(min(g$dt), max(g$dt), by = "hour")) %>%
+    left_join(select(g, dt, y), by = "dt")
+  
+  # F if missing
+  ok <- !is.na(grid$y)  
+  
+  # rolling sum of y, lagged by 1 week (missing counts as 0) 
+  s  <- as.numeric(stats::filter(ifelse(ok, grid$y, 0), rep(1, 168), sides = 1))
+  # rolling count of non-missing y's, lagged by 1 week
+  n  <- as.numeric(stats::filter(as.numeric(ok),        rep(1, 168), sides = 1))
+  # rolling mean users per hour, lagged  by 1 week (NA's for missing hrs)
+  roll <- ifelse(n > 0, s / n, NA_real_)
+  grid %>% transmute(
+    dt,
+    lagA   = dplyr::lag(y,    LAG1),  #same hr 1 day prior (or min. lag)
+    lagB   = dplyr::lag(y,    LAG1 + 168),  #same hr (min.lag + 1 week) prior
+    roll7d = dplyr::lag(roll, LAG1)  #mean users 1 week prior
+  )
+}
+
+# ADD PREDICTOR COLUMNS
+add_features <- function(d) {
+  d  <- arrange(d, type, dt)  # sort by user type, then chronologically
+  
+  # get lagged data for each group
+  lf <- d %>% group_by(type) %>% group_modify(\(g, k) lag_feats(g)) %>% ungroup()
+  
+  # join lagged data to the original data
+  # code user type as a number
+  # get user x workingday interaction categories
+  d %>% left_join(lf, by = c("type", "dt")) %>% 
+    mutate(type_n = as.integer(type),   # code user type as a number
+           grp = interaction(type, workingday, drop = TRUE))
+}
+
+# add features to raw dataset, get separate datasets for 2 methods
+dat_list <- list(
+  #total    = add_features(total_d),
+  separate = add_features(raw),
+  pooled   = add_features(raw)
+)
+
+# define Poisson deviance per observation (error measure for count data)
+pois_dev <- function(y, mu) {
+  mu <- pmax(mu, 1e-8)  #if fitted value is 0, recode as 1e-8 to avoid log(0)
+  2 * ( ifelse(y > 0, y*log(y/mu), 0) - (y-mu) )
+}
+
+
+# define GAM / BAM models ------------------------------------------------------
+
+# define the formula
+gam_formula <- function(pooled) {
+  if (pooled) {    # gam for pooled method
+    f <- y ~ type * (t + dow*holiday) +
+      s(hr,  by = grp,  bs = "cc", k = 24) +
+      s(doy, by = type, bs = "cc", k = 12)
+    if (USE_WEATHER) f <- update(f, . ~ . + weather3 + s(temp, by = type, k = 8) +
+                                   s(hum, k = 6) + s(windspeed, k = 6))
+  } else {   # gam for separate models
+    f <- y ~ t + dow*holiday +
+      s(hr,  by = workingday, bs = "cc", k = 24) +
+      s(doy, bs = "cc", k = 12)
+    if (USE_WEATHER) f <- update(f, . ~ . + weather3 + s(temp, k = 8) +
+                                   s(hum, k = 6) + s(windspeed, k = 6))
+  }
+  f
+}
+
+# fit a GAM model
+gam_fit <- function(tr, pooled){
+  args <- list(formula=gam_formula(pooled), family=nb(),
+               data = tr, method = "REML", knots = KNOTS, nthreads = NTHREADS)
+  do.call(gam, args)
+}
+
+# fit a BAM model with AR1
+bam_fit <- function(tr, pooled, rho = NULL) {
+  args <- list(formula = gam_formula(pooled), family = nb(), data = tr,
+               method = "fREML", discrete = TRUE, nthreads = NTHREADS,
+               knots = KNOTS)
+  if (!is.null(rho)) {
+    args$rho      <- rho
+    args$AR.start <- tr$series.start
+  }
+  do.call(bam, args)
+}
+
+# Run this for every fold 
+# (fit model on training data, return test data w/ values from model)
+# ar = "noar" (run GAM model) or "ar1" (estimate rho from GAM & fit BAM)
+gam_fold <- function(tr, te, pooled, ar) {
+  # define series.start for each user type series
+  tr <- arrange(tr, type, dt)
+  te <- arrange(te, type, dt)
+  tr$series.start <- !duplicated(tr$type) 
+
+  m   <- gam_fit(tr, pooled)  #fit the gam model
+  rho <- 0
+
+  if (ar != "noar") {
+    rho   <- start_value_rho(m)
+    rho <- min(max(rho, 0), 0.95)  #make sure rho isn't <0 or >.95
+    if (rho > 0.01) m <- bam_fit(tr, pooled, rho)  #fit bam with ar1 errors
+  }
+
+  # get predicted values
+  mu  <- as.numeric(predict(m, newdata = te, type = "response"))
+  
+  # return model results
+  out <- te %>% transmute(date, dt, type, y, mu = mu)
+  out$rho   <- rho
+  out
+}
+
+# run all folds
+run_gam <- function(d, pooled, ar) {
+  # loop over all folds (i is the fold name)
+  imap_dfr(folds, function(f, i) {
+    message("  ", i)  #print what fold you're on - progress check
+    tr <- filter(d, date %in% f$train)
+    te <- filter(d, date %in% f$test)
+    if (pooled || nlevels(d$type) == 1) { # run one model:
+      gam_fold(tr, te, pooled, ar)
+    } else { # run 2 separate models, data filtered by user type, then stack results:
+      map_dfr(levels(d$type), \(ty)
+        gam_fold(filter(tr, type == ty), filter(te, type == ty), FALSE, ar))
+    }
+  }, .id = "fold")  # add a fold number column
+}
+
+
+
+# XGBoost models ---------------------------------------------------------------
+
+#select just the numeric predictors
+xgb_feats <- function(pooled) {
+  c("hr", "doy", "month", "dow", "workingday_n", "holiday_n",
+    if (USE_WEATHER) c("weather_n", "temp", "hum", "windspeed"),
+    "lagA", "lagB", "roll7d",
+    if (pooled) "type_n")
+}
+
+# get xgboost data matrix
+make_dm <- function(df, feats) {
+  xgb.DMatrix(
+    as.matrix(df[, feats]),
+    label       = df$y,
+    # offset on the log scale - model learns the ratio to the recent 7-day level
+    # accounts for the upward trend across time
+    base_margin = if (USE_OFFSET) log(pmax(coalesce(df$roll7d, 1), 1)) else NULL
+  )
+}
+
+# run this for every fold
+xgb_fold <- function(tr, te, pooled) {
+  feats <- xgb_feats(pooled)  #select appropriate predictors
+  # drops first ~3 weeks because there's no lagged data available yet
+  # first ~3 weeks just serve as a baseline for the rest of the training dataset
+  tr <- tr %>% filter(!is.na(roll7d)) %>% arrange(type, dt)   
+  te <- te %>% arrange(type, dt)
+
+  #split training set - get validation set (last __ days) for choosing # rounds only
+  cut <- max(tr$date) - HORIZON_DAYS  
+  itr <- filter(tr, date <= cut)  
+  iva <- filter(tr, date >  cut)  
+  dva <- make_dm(iva, feats)
+
+  #train model on inner training set
+  m_in <- xgb.train(params = PARAMS, data = make_dm(itr, feats),
+                    nrounds = NMAX, verbose = 0)
+  
+  # candidate number of rounds (diff # rounds chosen each fold)
+  grid <- seq(25, NMAX, by = 25)
+  # inner validation set deviance on first n rounds
+  dev  <- map_dbl(grid, \(n)
+    mean(pois_dev(iva$y, predict(m_in, dva, iterationrange = c(1, n)))))
+  #select # rounds with lowest deviance
+  best <- grid[which.min(dev)]
+
+  #retrain on full training window using best # of rounds
+  m  <- xgb.train(params = PARAMS, data = make_dm(tr, feats),
+                  nrounds = best, verbose = 0)
+  
+  #get predicted values for test set
+  mu <- predict(m, make_dm(te, feats))  
+  te %>% transmute(date, dt, type, y, mu = mu, rho = NA_real_)
+}
+
+# run all of the folds (same idea as run_gam)
+run_xgb <- function(d, pooled) {
+  imap_dfr(folds, function(f, i) {
+    message("  ", i)
+    tr <- filter(d, date %in% f$train)
+    te <- filter(d, date %in% f$test)
+    if (pooled || nlevels(d$type) == 1) {
+      xgb_fold(tr, te, pooled)
+    } else {
+      map_dfr(levels(d$type), \(ty)
+        xgb_fold(filter(tr, type == ty), filter(te, type == ty), FALSE))
+    }
+  }, .id = "fold")
+}
+
+
+# EXECUTE - TAKES A LONG TIME!! ------------------------------------------------
+models <- c("gam_noar", "gam_ar1", "xgb")
+grid   <- expand_grid(scenario = names(dat_list), model = models)
+
+QUICK        <- FALSE  # TRUE = run only the first 3 folds to test
+if (QUICK) folds <- folds[1:3]
+
+# print fold info
+message(length(folds), " folds; first test block starts ",
+        min(folds[[1]]$test), ", last ends ", max(folds[[length(folds)]]$test))
+
+
+# Run once without weather variables
+USE_WEATHER  <- FALSE  # use weather predictors in the model?
+preds <- pmap_dfr(grid, function(scenario, model) {
+  message("Running: ", scenario, " / ", model)
+  d      <- dat_list[[scenario]]
+  pooled <- scenario == "pooled"
+  p <- if (model == "xgb") {
+    run_xgb(d, pooled)
+  } else {
+    run_gam(d, pooled, sub("gam_", "", model))
+  }
+  mutate(p, scenario = scenario, model = model)
+})
+
+
+
+
+
+# Evaluate Models --------------------------------------------------------------
+
+totals <- preds %>%
+  group_by(scenario, model, fold, date, dt) %>%
+  summarise(y     = sum(y),
+            mu    = sum(mu),
+            .groups = "drop") %>%
+  mutate(
+    dev      = pois_dev(y, mu),
+  )
+
+# daily totals: hourly noise averages out, which is closer to how you'd use
+# the forecasts for longer-run trends
+daily <- totals %>%
+  group_by(scenario, model, fold, date) |>
+  summarise(y = sum(y), mu = sum(mu), .groups = "drop")
+
+metrics <- totals %>%
+  group_by(scenario, model) %>%
+  summarise(MAE      = mean(abs(y - mu)),
+            RMSE     = sqrt(mean((y - mu)^2)),
+            PoisDev  = mean(dev),
+            .groups  = "drop") %>%
+  left_join(daily %>%
+              group_by(scenario, model) %>%
+              summarise(MAE_daily = mean(abs(y - mu)), .groups = "drop"),
+            by = c("scenario", "model")) %>%
+  arrange(MAE)
+
+print(metrics, n = Inf)
+
+# Average rho chosen by the AR1 models
+preds %>%
+  filter(grepl("ar1", model)) %>%
+  distinct(scenario, model, fold, type, rho) %>%
+  group_by(scenario, model) %>%
+  summarise(mean_rho = mean(rho), .groups = "drop") %>%
+  print()
+
+
+# Plots ------------------------------------------------------------------------
+fold_metrics <- totals %>%
+  group_by(scenario, model, fold) %>%
+  summarise(start = min(date), MAE = mean(abs(y - mu)), .groups = "drop")
+
+p1 <- ggplot(fold_metrics, aes(start, MAE, colour = model)) +
+  geom_line() + geom_point() +
+  facet_wrap(~ scenario, ncol = 1) +
+  labs(x = "Start of test block", y = "MAE (total users per hour)",
+       title = "Out-of-sample error by fold")
+
+p2 <- ggplot(daily, aes(date)) +
+  geom_line(aes(y = y), data = filter(daily, model == models[1]),
+            colour = "black", linewidth = 0.6) +
+  geom_line(aes(y = mu, colour = model, group = interaction(model, fold)),
+            linewidth = 0.5) +
+  facet_wrap(~ scenario, ncol = 1) +
+  labs(x = NULL, y = "Total users per day",
+       title = "Daily totals: forecasts (coloured) vs observed (black)")
+
+print(p1)
+print(p2)
+
+
+
+
+
+
+
+
+# Run again with weather variables
+USE_WEATHER  <- TRUE  # use weather predictors in the model?
+preds <- pmap_dfr(grid, function(scenario, model) {
+  message("Running: ", scenario, " / ", model)
+  d      <- dat_list[[scenario]]
+  pooled <- scenario == "pooled"
+  p <- if (model == "xgb") {
+    run_xgb(d, pooled)
+  } else {
+    run_gam(d, pooled, sub("gam_", "", model))
+  }
+  mutate(p, scenario = scenario, model = model)
+})
+
+totals <- preds %>%
+  group_by(scenario, model, fold, date, dt) %>%
+  summarise(y     = sum(y),
+            mu    = sum(mu),
+            .groups = "drop") %>%
+  mutate(
+    dev      = pois_dev(y, mu),
+  )
+
+# daily totals: hourly noise averages out, which is closer to how you'd use
+# the forecasts for longer-run trends
+daily <- totals %>%
+  group_by(scenario, model, fold, date) |>
+  summarise(y = sum(y), mu = sum(mu), .groups = "drop")
+
+metrics <- totals %>%
+  group_by(scenario, model) %>%
+  summarise(MAE      = mean(abs(y - mu)),
+            RMSE     = sqrt(mean((y - mu)^2)),
+            PoisDev  = mean(dev),
+            .groups  = "drop") %>%
+  left_join(daily %>%
+              group_by(scenario, model) %>%
+              summarise(MAE_daily = mean(abs(y - mu)), .groups = "drop"),
+            by = c("scenario", "model")) %>%
+  arrange(MAE)
+
+print(metrics, n = Inf)
+
+# Average rho chosen by the AR1 models
+preds %>%
+  filter(grepl("ar1", model)) %>%
+  distinct(scenario, model, fold, type, rho) %>%
+  group_by(scenario, model) %>%
+  summarise(mean_rho = mean(rho), .groups = "drop") %>%
+  print()
+
+
+# Plots ------------------------------------------------------------------------
+fold_metrics <- totals %>%
+  group_by(scenario, model, fold) %>%
+  summarise(start = min(date), MAE = mean(abs(y - mu)), .groups = "drop")
+
+p1 <- ggplot(fold_metrics, aes(start, MAE, colour = model)) +
+  geom_line() + geom_point() +
+  facet_wrap(~ scenario, ncol = 1) +
+  labs(x = "Start of test block", y = "MAE (total users per hour)",
+       title = "Out-of-sample error by fold")
+
+p2 <- ggplot(daily, aes(date)) +
+  geom_line(aes(y = y), data = filter(daily, model == models[1]),
+            colour = "black", linewidth = 0.6) +
+  geom_line(aes(y = mu, colour = model, group = interaction(model, fold)),
+            linewidth = 0.5) +
+  facet_wrap(~ scenario, ncol = 1) +
+  labs(x = NULL, y = "Total users per day",
+       title = "Daily totals: forecasts (coloured) vs observed (black)")
+
+print(p1)
+print(p2)
+```
+
+
+
+Compare to basic prediction technique - same hour last week:
+
+```{r}
+
+all_hours$same.hr.last.wk.reg <- lag(all_hours$registered, 168)
+all_hours$same.hr.last.wk.cas <- lag(all_hours$casual, 168)
+all_hours <- all_hours %>% mutate(same.hr.last.wk.reg = ifelse(is.na(same.hr.last.wk.reg),0,same.hr.last.wk.reg),
+                                  same.hr.last.wk.cas = ifelse(is.na(same.hr.last.wk.cas),0,same.hr.last.wk.cas),
+                                  same.hr.last.wk.tot = same.hr.last.wk.reg + same.hr.last.wk.cas)
+all_hours$tot_users[is.na(all_hours$tot_users)] <- 0
+
+use <- all_hours[169:nrow(all_hours),]
+
+cat("\n ===== Same Hour Last Week: ===== \n")
+cat("\n MAE: ",mean(abs(use$tot_users - use$same.hr.last.wk.tot)),"\n")
+cat("\n RMSE: ", sqrt(mean((use$tot_users - use$same.hr.last.wk.tot)^2)),"\n")
+
+daily <- use %>% group_by(date) %>% summarize(y=sum(tot_users), pred=sum(same.hr.last.wk.tot))
+cat("\n Daily MAE: ",mean(abs(daily$y - daily$pred)), "\n")
+
+pd <- use %>% dplyr::select(same.hr.last.wk.tot, tot_users) %>% 
+  mutate(y=same.hr.last.wk.tot,
+         pred=ifelse(tot_users==0, 1e-8, tot_users))
+  
+cat("\n Mean Pois Dev: ", mean(2*(ifelse(pd$y==0, 0, pd$y * log(pd$y / pd$pred)) - (pd$y - pd$pred))), "\n")
+
+
+```
