@@ -33,7 +33,7 @@ This project investigates how time and weather variables are associated with dem
 
 The data are hourly Capital Bikeshare rentals from January 1, 2011 to December 31, 2012 combined with weather and calendar information. Each row is one hour, and there are **n = 17,737** hours of data. The outcome is the total count, which is the sum of registered and casual riders. 
 
-[View Variable Descriptions Here]{Data Dictionary - TX EV Adoption-2.pdf)
+[View Variable Descriptions Here]{Data%20Dictionary%20-%20Bike%20Rentals.pdf)
 
 Some hours are absent from the file. Several of the longest gaps overlap with major storms in the D.C. area (e.g., a 12-hour gap during Hurricane Irene, August 2011). These gaps were flagged so that autocorrelation is not carried across them (AR(1) time series restarts). The gaps were not treated as having zero rentals, because there was no explanation in the dataset documentation about why all of these hours were missing.
 
@@ -54,6 +54,8 @@ Fanaee-T, H. (2013). Bike Sharing [Dataset]. UCI Machine Learning Repository. ht
 - Packages: tidyr, dplyr, lubridate, ggplot2, patchwork, astsa, mgcv, DescTools, xgboost, itsadug, rsample, purrr
 
 Run all chunks of the project [R markdown file]{Bike-Rental-Demand.Rmd) in order, or knit the document. 
+
+Running the full script can take upwards of 7 hours. Chunks 1 - 19 (up to the XGBoost models in RQ5) can be run in minutes. 
 
 
 --------------------------------------------------------
